@@ -330,6 +330,11 @@
           </div>
           <div id="outMsg" class="msg hidden" role="status"></div>
         </div>
+        <div class="toolbar" style="margin:0 0 4px" role="group" aria-label="Outreach status">
+          <button class="btn small primary" id="outTab-active" type="button">Active</button>
+          <button class="btn small" id="outTab-sent" type="button">Sent</button>
+          <button class="btn small" id="outTab-rejected" type="button">Rejected</button>
+        </div>
         <div id="outList" style="display:grid;gap:12px"></div>
         <div class="empty hidden" id="outEmpty">No drafts yet. Draft emails or LinkedIn notes for your top leads.</div>
       </section>
@@ -907,11 +912,26 @@
         recount();
         renderOutreach();
       }
+      var outTab = 'active';
+      function tabOf(d) { return d.status === 'sent' ? 'sent' : (d.status === 'rejected' ? 'rejected' : 'active'); }
       function renderOutreach() {
         var box = $('outList');
         box.innerHTML = '';
-        show($('outEmpty'), !drafts.length);
-        drafts.forEach(function (d) { box.appendChild(outCard(d)); });
+        var counts = { active: 0, sent: 0, rejected: 0 };
+        drafts.forEach(function (d) { counts[tabOf(d)]++; });
+        var labels = { active: 'Active', sent: 'Sent', rejected: 'Rejected' };
+        ['active', 'sent', 'rejected'].forEach(function (t) {
+          var b = $('outTab-' + t);
+          b.textContent = labels[t] + ' (' + counts[t] + ')';
+          b.className = 'btn small' + (outTab === t ? ' primary' : '');
+          b.setAttribute('aria-pressed', String(outTab === t));
+        });
+        var shown = drafts.filter(function (d) { return tabOf(d) === outTab; });
+        $('outEmpty').textContent = outTab === 'active'
+          ? 'No active drafts. Run the agent team or draft emails for top leads.'
+          : (outTab === 'sent' ? 'No sent emails yet.' : 'No rejected drafts.');
+        show($('outEmpty'), !shown.length);
+        shown.forEach(function (d) { box.appendChild(outCard(d)); });
       }
       async function saveDraft(d, patch) {
         var r = await sb.from('outreach_drafts').update(patch).eq('id', d.id);
@@ -1033,6 +1053,9 @@
         if (row.childNodes.length) card.appendChild(row);
         return card;
       }
+      ['active', 'sent', 'rejected'].forEach(function (t) {
+        $('outTab-' + t).addEventListener('click', function () { outTab = t; renderOutreach(); });
+      });
       $('outDraftEmail').addEventListener('click', function () { draftFor('email'); });
       $('outDraftLi').addEventListener('click', function () { draftFor('linkedin'); });
       $('outMail').addEventListener('click', async function () {
