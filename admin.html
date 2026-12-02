@@ -248,6 +248,7 @@
         <button data-view="finder">Lead finder</button>
         <button data-view="automations">Automations <span class="count" id="cAuto">0</span></button>
         <button data-view="discover">Business finder</button>
+        <button data-view="outreach">Outreach <span class="count" id="cOut">0</span></button>
         <button data-view="assistant">AI assistant</button>
         <button data-view="settings">Settings</button>
       </nav>
@@ -314,6 +315,22 @@
           <div id="findMsg" class="msg hidden" role="status"></div>
         </div>
         <div class="table-wrap"><table><thead><tr><th>Business</th><th>Website</th><th>Phone</th><th>Address</th><th>Rating</th><th>AI fit and template</th><th></th></tr></thead><tbody id="findRows"></tbody></table><div class="empty" id="findEmpty">Search to see businesses here.</div></div>
+      </section>
+
+      <!-- OUTREACH AGENT (drafts, approval, send) -->
+      <section class="view hidden" data-panel="outreach">
+        <div class="page-head"><div><div class="kicker">Client outreach</div><h2>Outreach <i>agent</i></h2></div></div>
+        <div class="panel" style="display:grid;gap:12px;margin-bottom:16px">
+          <div class="sub">The agent drafts messages from each business's public facts. Nothing is sent until you approve it. LinkedIn notes are copied and sent by you, so your account stays safe. Opt-outs are respected automatically.</div>
+          <div class="toolbar" style="margin:0">
+            <button class="btn primary small" id="outDraftEmail" type="button">Draft emails for top 5 leads</button>
+            <button class="btn small" id="outDraftLi" type="button">Draft LinkedIn notes for top 5</button>
+            <button class="btn small" id="outMail" type="button">Check Gmail connection</button>
+          </div>
+          <div id="outMsg" class="msg hidden" role="status"></div>
+        </div>
+        <div id="outList" style="display:grid;gap:12px"></div>
+        <div class="empty hidden" id="outEmpty">No drafts yet. Draft emails or LinkedIn notes for your top leads.</div>
       </section>
 
       <!-- ASSISTANT (AI agent) -->
@@ -690,6 +707,7 @@
         renderOverview();
         renderEnquiries();
         renderPipeline();
+        loadOutreach().catch(function () {});
         renderFinder();
         renderAutomations();
         renderRuns();
@@ -859,11 +877,157 @@
       $('imgBtn').addEventListener('click', analyzeImage);
       $('healthBtn').addEventListener('click', checkKeys);
 
+      // ---------- outreach agent: drafts, approval, send (Gmail via lead-finder) ----------
+      var drafts = [];
+      function mk(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = text; return n; }
+      function outMsg(text) { $('outMsg').textContent = text; show($('outMsg'), true); }
+      function recount() { $('cOut').textContent = drafts.filter(function (d) { return d.status === 'draft' || d.status === 'approved'; }).length; }
+      async function loadOutreach() {
+        var r = await sb.from('outreach_drafts').select('*').order('created_at', { ascending: false }).limit(100);
+        if (r.error) { outMsg('Could not load drafts: ' + r.error.message); return; }
+        drafts = r.data || [];
+        recount();
+        renderOutreach();
+      }
+      function renderOutreach() {
+        var box = $('outList');
+        box.innerHTML = '';
+        show($('outEmpty'), !drafts.length);
+        drafts.forEach(function (d) { box.appendChild(outCard(d)); });
+      }
+      async function saveDraft(d, patch) {
+        var r = await sb.from('outreach_drafts').update(patch).eq('id', d.id);
+        if (r.error) { outMsg('Could not save: ' + r.error.message); return false; }
+        Object.assign(d, patch);
+        recount();
+        renderOutreach();
+        return true;
+      }
+      async function draftFor(channel) {
+        var pool = state.leads.filter(function (l) {
+          return l.stage !== 'lost' && (l.website || l.company) && !drafts.some(function (d) { return d.lead_id === l.id && d.channel === channel && d.status !== 'rejected'; });
+        }).sort(function (a, b) { return (b.score || 0) - (a.score || 0); }).slice(0, 5);
+        if (!pool.length) { outMsg('No new leads to draft for. Find or add leads first.'); return; }
+        outMsg('Drafting ' + pool.length + ' ' + (channel === 'email' ? 'email(s)' : 'LinkedIn note(s)') + '...');
+        var made = 0;
+        for (var i = 0; i < pool.length; i++) {
+          var l = pool[i];
+          try {
+            var out = await callFn({ action: 'draft_outreach', channel: channel, lead: { company: l.company, website: l.website, industry: l.industry, notes: l.notes } });
+            var ins = await sb.from('outreach_drafts').insert({ lead_id: l.id, company: l.company, website: l.website || null, channel: channel, subject: out.subject || null, body: out.body, status: 'draft' }).select().single();
+            if (ins.error) throw new Error(ins.error.message);
+            drafts.unshift(ins.data);
+            made++;
+          } catch (e) { outMsg('Stopped at ' + l.company + ': ' + (e.message || e)); break; }
+        }
+        recount();
+        renderOutreach();
+        if (made) outMsg(made + ' draft(s) ready. Review each one and approve before anything is sent.');
+      }
+      async function findEmailFor(d) {
+        if (!d.website) { outMsg('This lead has no website, so the agent cannot look for an email. Add it by hand.'); return null; }
+        outMsg('Looking for a public contact email on ' + d.website + '...');
+        var out = await callFn({ action: 'find_email', website: d.website });
+        if (out.email) return out.email;
+        outMsg('No email found on the public pages. Add it by hand, or use LinkedIn instead.');
+        return null;
+      }
+      async function sendDraft(d) {
+        if (!confirm('Send this email to ' + d.to_email + ' now?')) return;
+        outMsg('Sending...');
+        try {
+          await callFn({ action: 'send_outreach', draft_id: d.id });
+          outMsg('Sent to ' + d.to_email + '.');
+        } catch (e) {
+          outMsg('Not sent: ' + (e.message || e));
+        }
+        await loadOutreach();
+      }
+      async function optOut(d) {
+        var addr = (d.to_email || '').trim().toLowerCase();
+        if (addr) {
+          var s = await sb.from('email_suppression').upsert({ email: addr, reason: 'Opted out or asked to be removed' });
+          if (s.error) { outMsg('Could not record opt-out: ' + s.error.message); return; }
+        }
+        await saveDraft(d, { status: 'rejected', error: 'Opted out' });
+        outMsg('Recorded. This address will not be contacted again.');
+      }
+      function outCard(d) {
+        var card = mk('div', 'panel');
+        card.style.cssText = 'display:grid;gap:10px';
+        card.appendChild(mk('div', 'sub', d.company + '  ·  ' + (d.channel === 'email' ? 'Email' : 'LinkedIn note') + '  ·  ' + String(d.status).toUpperCase()));
+        if (d.error) card.appendChild(mk('div', 'msg', 'Last error: ' + d.error));
+        var editable = d.status === 'draft' || d.status === 'approved';
+        var toInput = mk('input'), subInput = mk('input'), body = mk('textarea');
+        toInput.type = 'email'; toInput.placeholder = 'Recipient email'; toInput.value = d.to_email || ''; toInput.setAttribute('aria-label', 'Recipient email');
+        subInput.placeholder = 'Subject'; subInput.value = d.subject || ''; subInput.setAttribute('aria-label', 'Subject');
+        body.rows = 6; body.value = d.body || ''; body.setAttribute('aria-label', 'Message'); body.style.width = '100%';
+        if (d.channel === 'email') { card.appendChild(toInput); card.appendChild(subInput); }
+        card.appendChild(body);
+        if (!editable) { body.readOnly = true; toInput.readOnly = true; subInput.readOnly = true; }
+        if (d.sent_at) card.appendChild(mk('div', 'sub', 'Sent at ' + new Date(d.sent_at).toLocaleString()));
+        var row = mk('div', 'toolbar');
+        row.style.margin = '0';
+        function btn(label, primary, fn) {
+          var b = mk('button', 'btn small' + (primary ? ' primary' : ''), label);
+          b.type = 'button';
+          b.addEventListener('click', function () {
+            b.disabled = true;
+            Promise.resolve().then(fn).catch(function (e) { outMsg(e.message || String(e)); }).then(function () { b.disabled = false; });
+          });
+          row.appendChild(b);
+        }
+        function currentPatch() {
+          var p = { body: body.value.trim() };
+          if (d.channel === 'email') { p.to_email = toInput.value.trim().toLowerCase() || null; p.subject = subInput.value.trim() || null; }
+          return p;
+        }
+        if (editable) {
+          btn('Save changes', false, async function () {
+            var p = currentPatch();
+            if (d.status === 'approved') p.status = 'draft';
+            if (await saveDraft(d, p)) outMsg('Saved.');
+          });
+        }
+        if (d.channel === 'email' && editable) {
+          if (!d.to_email) btn('Find email on their website', false, async function () {
+            var found = await findEmailFor(d);
+            if (found) { await saveDraft(d, { to_email: found }); outMsg('Email found: ' + found + '. Review it, then approve.'); }
+          });
+          if (d.status === 'draft') btn('Approve', true, async function () {
+            if (!toInput.value.trim()) { outMsg('Add a recipient email first.'); return; }
+            var p = currentPatch(); p.status = 'approved';
+            if (await saveDraft(d, p)) outMsg('Approved. You can send it now.');
+          });
+          if (d.status === 'approved') btn('Send email', true, function () { return sendDraft(d); });
+          btn('Opted out', false, function () { return optOut(d); });
+          btn('Reject', false, function () { return saveDraft(d, { status: 'rejected' }); });
+        }
+        if (d.channel === 'linkedin' && editable) {
+          btn('Copy note', true, async function () {
+            try { await navigator.clipboard.writeText(body.value); outMsg('Note copied. Paste it in LinkedIn and send it yourself.'); }
+            catch (e) { outMsg('Copy failed. Select the text and copy it by hand.'); }
+          });
+          btn('Mark as sent on LinkedIn', false, function () { return saveDraft(d, { status: 'sent', sent_at: new Date().toISOString() }); });
+          btn('Reject', false, function () { return saveDraft(d, { status: 'rejected' }); });
+        }
+        if (row.childNodes.length) card.appendChild(row);
+        return card;
+      }
+      $('outDraftEmail').addEventListener('click', function () { draftFor('email'); });
+      $('outDraftLi').addEventListener('click', function () { draftFor('linkedin'); });
+      $('outMail').addEventListener('click', async function () {
+        outMsg('Checking Gmail...');
+        try { var out = await callFn({ action: 'mail_status' }); outMsg('Gmail connected as ' + out.from + '. Daily limit: ' + out.daily_cap + ' emails.'); }
+        catch (e) { outMsg('Gmail not connected: ' + (e.message || e)); }
+      });
+
       // ---------- navigation ----------
       function go(view) {
         $$('.nav button').forEach(function (b) { if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
         $$('[data-panel]').forEach(function (p) { show(p, p.dataset.panel === view); if (p.dataset.panel === view) { p.classList.remove('view'); void p.offsetWidth; p.classList.add('view'); } });
         if (view === 'overview') animateKpis();
+        if (view === 'outreach') loadOutreach();
         window.scrollTo({ top: 0, behavior: 'auto' });
         history.replaceState(null, '', '#' + view);
       }
