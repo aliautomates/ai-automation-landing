@@ -249,6 +249,7 @@
         <button data-view="automations">Automations <span class="count" id="cAuto">0</span></button>
         <button data-view="discover">Business finder</button>
         <button data-view="outreach">Outreach <span class="count" id="cOut">0</span></button>
+        <button data-view="agents">Agent team</button>
         <button data-view="assistant">AI assistant</button>
         <button data-view="settings">Settings</button>
       </nav>
@@ -331,6 +332,23 @@
         </div>
         <div id="outList" style="display:grid;gap:12px"></div>
         <div class="empty hidden" id="outEmpty">No drafts yet. Draft emails or LinkedIn notes for your top leads.</div>
+      </section>
+
+      <!-- AGENT TEAM (Manager, Scout, Analyst, Contact finder, Writer, Reviewer) -->
+      <section class="view hidden" data-panel="agents">
+        <div class="page-head"><div><div class="kicker">Automation team</div><h2>Agent <i>team</i></h2></div></div>
+        <div class="panel" style="display:grid;gap:12px;margin-bottom:16px">
+          <div class="sub">Describe the clients you want. The team plans the search, finds public businesses on Google Maps, scores them, looks for public contact emails, writes drafts and checks them. Everything is saved as drafts in Outreach. Nothing is sent without your approval.</div>
+          <textarea id="agentGoal" rows="3" placeholder="e.g. Find dental clinics in Lahore and Karachi that need booking reminders and WhatsApp follow-up" aria-label="Agent goal" style="width:100%"></textarea>
+          <div class="toolbar" style="margin:0">
+            <select id="agentMax" aria-label="How many drafts"><option value="2">2 drafts</option><option value="3" selected>3 drafts</option><option value="5">5 drafts</option></select>
+            <button class="btn primary small" id="agentRun" type="button">Run agent team</button>
+            <span class="spacer"></span><span class="muted">Takes 1 to 3 minutes.</span>
+          </div>
+          <div id="agentMsg" class="msg hidden" role="status"></div>
+        </div>
+        <div id="agentRuns" style="display:grid;gap:12px"></div>
+        <div class="empty hidden" id="agentEmpty">No runs yet. Give the team a goal above.</div>
       </section>
 
       <!-- ASSISTANT (AI agent) -->
@@ -957,6 +975,7 @@
         card.style.cssText = 'display:grid;gap:10px';
         card.appendChild(mk('div', 'sub', d.company + '  ·  ' + (d.channel === 'email' ? 'Email' : 'LinkedIn note') + '  ·  ' + String(d.status).toUpperCase()));
         if (d.error) card.appendChild(mk('div', 'msg', 'Last error: ' + d.error));
+        if (d.review) card.appendChild(mk('div', 'sub', d.review));
         var editable = d.status === 'draft' || d.status === 'approved';
         var toInput = mk('input'), subInput = mk('input'), body = mk('textarea');
         toInput.type = 'email'; toInput.placeholder = 'Recipient email'; toInput.value = d.to_email || ''; toInput.setAttribute('aria-label', 'Recipient email');
@@ -1022,12 +1041,62 @@
         catch (e) { outMsg('Gmail not connected: ' + (e.message || e)); }
       });
 
+      // ---------- agent team: runs on lead-finder (Maps, Groq, Gemini), saves drafts for approval ----------
+      function agentMsg(t) { $('agentMsg').textContent = t; show($('agentMsg'), true); }
+      async function loadRuns() {
+        var r = await sb.from('agent_runs').select('*').order('created_at', { ascending: false }).limit(10);
+        if (r.error) { agentMsg('Could not load runs: ' + r.error.message); return; }
+        renderRuns(r.data || []);
+      }
+      function renderRuns(runs) {
+        var box = $('agentRuns');
+        box.innerHTML = '';
+        show($('agentEmpty'), !runs.length);
+        runs.forEach(function (run) {
+          var card = mk('div', 'panel');
+          card.style.cssText = 'display:grid;gap:8px';
+          card.appendChild(mk('div', 'sub', new Date(run.created_at).toLocaleString() + '  ·  ' + String(run.status).toUpperCase()));
+          card.appendChild(mk('div', '', run.goal));
+          var s = run.summary || {};
+          var line = [];
+          if (s.found !== undefined) line.push(s.found + ' new businesses');
+          if (s.drafts_saved !== undefined) line.push(s.drafts_saved + ' drafts ready');
+          if (s.flagged) line.push(s.flagged + ' flagged by the reviewer');
+          if (s.error) line.push('Error: ' + s.error);
+          if (line.length) card.appendChild(mk('div', 'sub', line.join('  ·  ')));
+          (run.steps || []).forEach(function (st) {
+            card.appendChild(mk('div', 'sub', st.role + ' · ' + st.status + ' · ' + st.detail));
+          });
+          box.appendChild(card);
+        });
+      }
+      $('agentRun').addEventListener('click', async function () {
+        var goal = $('agentGoal').value.trim();
+        if (goal.length < 8) { agentMsg('Describe the goal in one sentence.'); return; }
+        var btn = $('agentRun');
+        btn.disabled = true;
+        agentMsg('The team is working. Keep this page open, this takes 1 to 3 minutes...');
+        try {
+          var out = await callFn({ action: 'agent_run', goal: goal, max_leads: Number($('agentMax').value) });
+          await loadRuns();
+          await loadOutreach();
+          if (out.error) agentMsg('The team stopped: ' + out.error);
+          else agentMsg('Done. ' + (out.drafts_saved || 0) + ' draft(s) are waiting for your approval in Outreach.');
+        } catch (e) {
+          agentMsg('Run failed: ' + (e.message || e));
+          await loadRuns();
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
       // ---------- navigation ----------
       function go(view) {
         $$('.nav button').forEach(function (b) { if (b.dataset.view === view) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
         $$('[data-panel]').forEach(function (p) { show(p, p.dataset.panel === view); if (p.dataset.panel === view) { p.classList.remove('view'); void p.offsetWidth; p.classList.add('view'); } });
         if (view === 'overview') animateKpis();
         if (view === 'outreach') loadOutreach();
+        if (view === 'agents') loadRuns();
         window.scrollTo({ top: 0, behavior: 'auto' });
         history.replaceState(null, '', '#' + view);
       }
